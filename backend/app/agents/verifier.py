@@ -9,6 +9,15 @@ from app.database.models import Lead
 class VerifierAgent(BaseAgent):
     MAX_RETRIES = 3
     RETRY_TARGET = "action"
+    MEETING_SUCCESS_STATUSES = {
+        "success",
+        "pending",
+        "test_proposal",
+        "proposal_created",
+        "proposal",
+        "scheduled",
+        "confirmed",
+    }
 
     def __init__(self):
         super().__init__(
@@ -41,24 +50,21 @@ class VerifierAgent(BaseAgent):
         successful_leads = []
         failure_reports = []
 
-        # Iterate over execution_results (keys are lead ids)
-        for lead_id_raw, result in execution_results.items():
-            # Normalize lead id: try to parse as int and skip if invalid
-            try:
-                lead_id = int(lead_id_raw)
-            except Exception:
-                await self.log(
-                    f"Verifier: unable to parse lead_id '{lead_id_raw}' as int; skipping record.",
-                    log_callback,
-                    message_type="warning",
-                )
-                continue
-
+        # Iterate over execution_results (keys are lead ids; treat them as UUID strings)
+        for lead_id, result in execution_results.items():
+            # lead_id is kept as-is (string UUID)
             lead = (
                 db.query(Lead)
                 .filter(Lead.id == lead_id)
                 .first()
             )
+
+            if lead is None:
+                await self.log(
+                    f"Verifier: lead '{lead_id}' was not found in the database.",
+                    log_callback,
+                    message_type="warning",
+                )
 
             email_result = result.get("email_sent", {})
             task_result = result.get("task_created", {})
@@ -66,7 +72,9 @@ class VerifierAgent(BaseAgent):
 
             email_ok = (email_result.get("status") == "success")
             task_ok = (task_result.get("status") == "success")
-            meeting_ok = (meeting_result.get("status") == "success")
+
+            meeting_status_val = (meeting_result.get("status") or "").lower()
+            meeting_ok = meeting_status_val in self.MEETING_SUCCESS_STATUSES
 
             failed_actions = []
 
@@ -95,6 +103,7 @@ class VerifierAgent(BaseAgent):
                 )
 
             if not failed_actions:
+                # keep lead_id as the original string UUID
                 successful_leads.append(lead_id)
                 continue
 
@@ -107,7 +116,7 @@ class VerifierAgent(BaseAgent):
             )
 
         # Prepare containers for retry decisions
-        retry_lead_ids: list[int] = []
+        retry_lead_ids: list[str] = []
 
         if failed_leads:
             await self.log(
@@ -198,7 +207,7 @@ class VerifierAgent(BaseAgent):
 
         # Finalize shared_state retry indicators and verification stage flags
         if retry_lead_ids:
-            # Queue retries (IDs as ints)
+            # Queue retries (IDs as strings)
             shared_state["retry_lead_ids"] = retry_lead_ids
             shared_state["leads_retry_count"] = retry_counts
             shared_state["next_agent"] = self.RETRY_TARGET
@@ -298,7 +307,10 @@ class VerifierAgent(BaseAgent):
                     "503",
                 )
             ):
-                return ("transient_provider_error", True)
+                return (
+                    "transient_provider_error",
+                    True,
+                )
 
             if any(
                 token in normalized_error
@@ -311,7 +323,10 @@ class VerifierAgent(BaseAgent):
                     "domain",
                 )
             ):
-                return ("recipient_or_payload_error", False)
+                return (
+                    "recipient_or_payload_error",
+                    False,
+                )
 
             if any(
                 token in normalized_error
@@ -323,26 +338,55 @@ class VerifierAgent(BaseAgent):
                     "403",
                 )
             ):
-                return ("provider_configuration_error", False)
+                return (
+                    "provider_configuration_error",
+                    False,
+                )
 
-            return ("email_provider_error", False)
+            return (
+                "email_provider_error",
+                False,
+            )
 
         if action == "crm_task_creation":
             if any(
                 token in normalized_error
-                for token in ("locked", "timeout", "temporarily unavailable")
+                for token in (
+                    "locked",
+                    "timeout",
+                    "temporarily unavailable",
+                )
             ):
-                return ("transient_database_error", True)
+                return (
+                    "transient_database_error",
+                    True,
+                )
 
-            return ("crm_task_persistence_error", False)
+            return (
+                "crm_task_persistence_error",
+                False,
+            )
 
         if action == "crm_meeting_proposal":
             if any(
                 token in normalized_error
-                for token in ("locked", "timeout", "temporarily unavailable")
+                for token in (
+                    "locked",
+                    "timeout",
+                    "temporarily unavailable",
+                )
             ):
-                return ("transient_database_error", True)
+                return (
+                    "transient_database_error",
+                    True,
+                )
 
-            return ("crm_meeting_persistence_error", False)
+            return (
+                "crm_meeting_persistence_error",
+                False,
+            )
 
-        return ("unknown_execution_error", False)
+        return (
+            "unknown_execution_error",
+            False,
+        )
