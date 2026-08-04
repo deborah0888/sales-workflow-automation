@@ -7,7 +7,8 @@ from app.database.models import Lead
 
 
 class VerifierAgent(BaseAgent):
-    MAX_RETRIES = 2
+    MAX_RETRIES = 3
+    RETRY_TARGET = "action"
 
     def __init__(self):
         super().__init__(
@@ -27,58 +28,45 @@ class VerifierAgent(BaseAgent):
         shared_state: dict,
         log_callback=None,
     ) -> dict:
-        execution_results = shared_state.get(
-            "execution_results",
-            {},
-        )
+        execution_results = shared_state.get("execution_results", {})
 
-        retry_counts = shared_state.get(
-            "leads_retry_count",
-            {},
-        )
+        # Ensure retry_counts is a dict with string keys for lead IDs
+        retry_counts = shared_state.get("leads_retry_count", {}) or {}
+        # normalize keys to strings (do not mutate incoming object reference unexpectedly)
+        retry_counts = {str(k): int(v) for k, v in retry_counts.items()}
 
-        await self.log(
-            "Auditing action execution records...",
-            log_callback,
-        )
+        await self.log("Auditing action execution records...", log_callback)
 
         failed_leads = []
         successful_leads = []
         failure_reports = []
 
-        for lead_id, result in execution_results.items():
+        # Iterate over execution_results (keys are lead ids)
+        for lead_id_raw, result in execution_results.items():
+            # Normalize lead id: try to parse as int and skip if invalid
+            try:
+                lead_id = int(lead_id_raw)
+            except Exception:
+                await self.log(
+                    f"Verifier: unable to parse lead_id '{lead_id_raw}' as int; skipping record.",
+                    log_callback,
+                    message_type="warning",
+                )
+                continue
+
             lead = (
                 db.query(Lead)
                 .filter(Lead.id == lead_id)
                 .first()
             )
 
-            email_result = result.get(
-                "email_sent",
-                {},
-            )
+            email_result = result.get("email_sent", {})
+            task_result = result.get("task_created", {})
+            meeting_result = result.get("meeting_scheduled", {})
 
-            task_result = result.get(
-                "task_created",
-                {},
-            )
-
-            meeting_result = result.get(
-                "meeting_scheduled",
-                {},
-            )
-
-            email_ok = (
-                email_result.get("status") == "success"
-            )
-
-            task_ok = (
-                task_result.get("status") == "success"
-            )
-
-            meeting_ok = (
-                meeting_result.get("status") == "success"
-            )
+            email_ok = (email_result.get("status") == "success")
+            task_ok = (task_result.get("status") == "success")
+            meeting_ok = (meeting_result.get("status") == "success")
 
             failed_actions = []
 
@@ -118,28 +106,26 @@ class VerifierAgent(BaseAgent):
                 }
             )
 
+        # Prepare containers for retry decisions
+        retry_lead_ids: list[int] = []
+
         if failed_leads:
             await self.log(
                 (
                     "Verification detected execution failures "
-                    f"for {len(failed_leads)} lead outreach "
-                    "records."
+                    f"for {len(failed_leads)} lead outreach records."
                 ),
                 log_callback,
                 message_type="warning",
             )
-
-            retry_lead_ids = []
 
             for failed_record in failed_leads:
                 lead_id = failed_record["lead_id"]
                 lead = failed_record["lead"]
                 failures = failed_record["failures"]
 
-                current_retries = retry_counts.get(
-                    lead_id,
-                    0,
-                )
+                lead_key = str(lead_id)
+                current_retries = retry_counts.get(lead_key, 0)
 
                 lead_name = (
                     f"{lead.first_name} {lead.last_name}"
@@ -147,18 +133,11 @@ class VerifierAgent(BaseAgent):
                     else f"Lead {lead_id}"
                 )
 
-                retryable_failures = [
-                    failure
-                    for failure in failures
-                    if failure["retryable"]
-                ]
+                # Split retryable vs permanent failures
+                retryable_failures = [f for f in failures if f.get("retryable")]
+                permanent_failures = [f for f in failures if not f.get("retryable")]
 
-                permanent_failures = [
-                    failure
-                    for failure in failures
-                    if not failure["retryable"]
-                ]
-
+                # Log reflections and append to failure_reports (preserve original format)
                 for failure in failures:
                     reflection_msg = (
                         f"Failure analysis for {lead_name}: "
@@ -168,11 +147,7 @@ class VerifierAgent(BaseAgent):
                         f"error='{failure['error']}'."
                     )
 
-                    await self.log(
-                        reflection_msg,
-                        log_callback,
-                        message_type="warning",
-                    )
+                    await self.log(reflection_msg, log_callback, message_type="warning")
 
                     failure_reports.append(
                         {
@@ -197,116 +172,87 @@ class VerifierAgent(BaseAgent):
                         message_type="error",
                     )
 
-                if (
-                    retryable_failures
-                    and current_retries < self.MAX_RETRIES
-                ):
-                    retry_counts[lead_id] = (
-                        current_retries + 1
-                    )
-
+                # Only queue retry when there are retryable failures and retries remain
+                if retryable_failures and current_retries < self.MAX_RETRIES:
+                    # increment per-lead retry count (use string key)
+                    retry_counts[lead_key] = current_retries + 1
                     retry_lead_ids.append(lead_id)
 
                     await self.log(
                         (
-                            f"Retry decision for {lead_name}: "
-                            "retryable failure detected. "
-                            f"Retry attempt "
-                            f"{current_retries + 1}/"
-                            f"{self.MAX_RETRIES} queued."
+                            f"Retry decision for {lead_name}: retryable failure detected. "
+                            f"Retry attempt {current_retries + 1}/{self.MAX_RETRIES} queued."
                         ),
                         log_callback,
                         message_type="warning",
                     )
-
                 elif retryable_failures:
                     await self.log(
                         (
-                            f"Retry limit reached for "
-                            f"{lead_name}. No additional automatic "
+                            f"Retry limit reached for {lead_name}. No additional automatic "
                             "execution pass will be queued."
                         ),
                         log_callback,
                         message_type="error",
                     )
 
-            if retry_lead_ids:
-                shared_state["retry_required"] = True
+        # Finalize shared_state retry indicators and verification stage flags
+        if retry_lead_ids:
+            # Queue retries (IDs as ints)
+            shared_state["retry_lead_ids"] = retry_lead_ids
+            shared_state["leads_retry_count"] = retry_counts
+            shared_state["next_agent"] = self.RETRY_TARGET
+            shared_state["retry_required"] = True
+            shared_state.setdefault("pipeline_stages", {})["verification_completed"] = False
 
-                shared_state["retry_lead_ids"] = (
-                    retry_lead_ids
-                )
+            await self.log(
+                (
+                    "Self-correction decision: queued "
+                    f"{len(retry_lead_ids)} lead records with retryable failures for re-execution."
+                ),
+                log_callback,
+            )
+        else:
+            # No retries queued — clean up any stale retry metadata
+            shared_state.pop("retry_lead_ids", None)
+            shared_state.pop("next_agent", None)
+            shared_state["leads_retry_count"] = retry_counts
+            shared_state["retry_required"] = False
+            shared_state.setdefault("pipeline_stages", {})["verification_completed"] = True
 
-                shared_state["leads_retry_count"] = (
-                    retry_counts
-                )
-
-                shared_state["pipeline_stages"][
-                    "verification_completed"
-                ] = False
-
+            if failed_leads:
                 await self.log(
                     (
-                        "Self-correction decision: queued "
-                        f"{len(retry_lead_ids)} lead records "
-                        "with retryable failures for "
-                        "re-execution."
-                    ),
-                    log_callback,
-                )
-
-            else:
-                shared_state["retry_required"] = False
-
-                shared_state["retry_lead_ids"] = []
-
-                shared_state["pipeline_stages"][
-                    "verification_completed"
-                ] = True
-
-                await self.log(
-                    (
-                        "Verification completed with unresolved "
-                        "execution failures. No eligible automatic "
-                        "retries remain."
+                        "Verification completed with unresolved execution failures. "
+                        "No eligible automatic retries remain."
                     ),
                     log_callback,
                     message_type="warning",
                 )
+            else:
+                await self.log(
+                    (
+                        "Verification SUCCESS: All controlled email deliveries were accepted, "
+                        "CRM follow-up tasks were created, and CRM meeting proposals were recorded."
+                    ),
+                    log_callback,
+                )
 
-        else:
-            shared_state["retry_required"] = False
-            shared_state["retry_lead_ids"] = []
-
-            shared_state["pipeline_stages"][
-                "verification_completed"
-            ] = True
-
-            await self.log(
-                (
-                    "Verification SUCCESS: All controlled email "
-                    "deliveries were accepted, CRM follow-up "
-                    "tasks were created, and CRM meeting "
-                    "proposals were recorded."
-                ),
-                log_callback,
-            )
-
+        # Preserve the existing verification_report for backward compatibility
         shared_state["verification_report"] = {
-            "verified_at": (
-                datetime.datetime.utcnow().isoformat()
-                + "Z"
-            ),
+            "verified_at": datetime.datetime.utcnow().isoformat() + "Z",
             "successful_leads": successful_leads,
-            "failed_leads": [
-                item["lead_id"]
-                for item in failed_leads
-            ],
-            "retry_lead_ids_queued": shared_state.get(
-                "retry_lead_ids",
-                [],
-            ),
+            "failed_leads": [item["lead_id"] for item in failed_leads],
+            "retry_lead_ids_queued": shared_state.get("retry_lead_ids", []),
             "failure_reports": failure_reports,
+        }
+
+        # Add the requested verification_summary structure while retaining verification_report
+        shared_state["verification_summary"] = {
+            "verified": successful_leads,
+            "retrying": list(shared_state.get("retry_lead_ids", [])),
+            "failed": [item["lead_id"] for item in failed_leads if item["lead_id"] not in shared_state.get("retry_lead_ids", [])],
+            "retry_counts": shared_state.get("leads_retry_count", {}),
         }
 
         return shared_state
@@ -316,10 +262,7 @@ class VerifierAgent(BaseAgent):
         action: str,
         result: dict,
     ) -> dict:
-        error = str(
-            result.get("error")
-            or "Unknown execution error"
-        ).strip()
+        error = str(result.get("error") or "Unknown execution error").strip()
 
         category, retryable = (
             VerifierAgent._classify_failure(
@@ -355,10 +298,7 @@ class VerifierAgent(BaseAgent):
                     "503",
                 )
             ):
-                return (
-                    "transient_provider_error",
-                    True,
-                )
+                return ("transient_provider_error", True)
 
             if any(
                 token in normalized_error
@@ -371,10 +311,7 @@ class VerifierAgent(BaseAgent):
                     "domain",
                 )
             ):
-                return (
-                    "recipient_or_payload_error",
-                    False,
-                )
+                return ("recipient_or_payload_error", False)
 
             if any(
                 token in normalized_error
@@ -386,55 +323,26 @@ class VerifierAgent(BaseAgent):
                     "403",
                 )
             ):
-                return (
-                    "provider_configuration_error",
-                    False,
-                )
+                return ("provider_configuration_error", False)
 
-            return (
-                "email_provider_error",
-                False,
-            )
+            return ("email_provider_error", False)
 
         if action == "crm_task_creation":
             if any(
                 token in normalized_error
-                for token in (
-                    "locked",
-                    "timeout",
-                    "temporarily unavailable",
-                )
+                for token in ("locked", "timeout", "temporarily unavailable")
             ):
-                return (
-                    "transient_database_error",
-                    True,
-                )
+                return ("transient_database_error", True)
 
-            return (
-                "crm_task_persistence_error",
-                False,
-            )
+            return ("crm_task_persistence_error", False)
 
         if action == "crm_meeting_proposal":
             if any(
                 token in normalized_error
-                for token in (
-                    "locked",
-                    "timeout",
-                    "temporarily unavailable",
-                )
+                for token in ("locked", "timeout", "temporarily unavailable")
             ):
-                return (
-                    "transient_database_error",
-                    True,
-                )
+                return ("transient_database_error", True)
 
-            return (
-                "crm_meeting_persistence_error",
-                False,
-            )
+            return ("crm_meeting_persistence_error", False)
 
-        return (
-            "unknown_execution_error",
-            False,
-        )
+        return ("unknown_execution_error", False)
