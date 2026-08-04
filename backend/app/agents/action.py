@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import asyncio
 import datetime
+from typing import Any
 
 import resend
 from sqlalchemy.orm import Session
@@ -8,77 +11,57 @@ from app.agents.base import BaseAgent
 from app.config import settings
 from app.database.models import Email, Lead, Meeting, Task
 
-RESEND_TEST_RECIPIENT = (
-    settings.TEST_RECIPIENT_EMAIL
-)
-RESEND_FROM_ADDRESS = (
-    "Sales Workflow <onboarding@resend.dev>"
-)
+RESEND_TEST_RECIPIENT = settings.TEST_RECIPIENT_EMAIL
+RESEND_FROM_ADDRESS = "Sales Workflow <onboarding@resend.dev>"
 
 
 def configure_resend() -> None:
     """
     Configure the Resend SDK using application settings.
     """
-
     api_key = settings.RESEND_API_KEY
-
     if not api_key:
-        raise ValueError(
-            "RESEND_API_KEY is not configured."
-        )
-
+        raise ValueError("RESEND_API_KEY is not configured.")
     resend.api_key = api_key
 
 
-def send_resend_email(
-    subject: str,
-    body: str,
-) -> tuple[bool, str | None, str | None]:
+def send_resend_email(subject: str, body: str) -> tuple[bool, str | None, str | None]:
     """
     Submit a controlled test email through Resend.
 
     Returns:
-        success
-        provider_email_id
-        error_message
+        (success, provider_email_id, error_message)
     """
-
     try:
         configure_resend()
 
-        response = resend.Emails.send(
-            {
-                "from": RESEND_FROM_ADDRESS,
-                "to": [
-                    RESEND_TEST_RECIPIENT
-                ],
-                "subject": subject,
-                "text": body,
-            }
-        )
+        response = resend.Emails.send({
+            "from": RESEND_FROM_ADDRESS,
+            "to": [RESEND_TEST_RECIPIENT],
+            "subject": subject,
+            "text": body,
+        })
 
         provider_email_id = response.get("id")
-
         if not provider_email_id:
-            return (
-                False,
-                None,
-                "Resend returned no email ID.",
-            )
+            return False, None, "Resend returned no email ID."
 
-        return (
-            True,
-            str(provider_email_id),
-            None,
-        )
-
+        return True, str(provider_email_id), None
     except Exception as error:
-        return (
-            False,
-            None,
-            str(error),
-        )
+        return False, None, str(error)
+
+
+def _deep_merge_dicts(existing: dict, update: dict) -> dict:
+    """
+    Recursively merge `update` into `existing`, updating only provided keys.
+    Returns the merged dict (modifies existing in place).
+    """
+    for k, v in update.items():
+        if isinstance(v, dict) and isinstance(existing.get(k), dict):
+            existing[k] = _deep_merge_dicts(existing.get(k, {}), v)
+        else:
+            existing[k] = v
+    return existing
 
 
 class ActionAgent(BaseAgent):
@@ -93,360 +76,303 @@ class ActionAgent(BaseAgent):
             ),
         )
 
-    async def execute(
-        self,
-        db: Session,
-        shared_state: dict,
-        log_callback=None,
-    ) -> dict:
-        selected_ids = shared_state[
-            "leads"
-        ]["selected_target_ids"]
+    async def execute(self, db: Session, shared_state: dict, log_callback=None) -> dict:
+        """
+        Execute outreach actions for leads with retry-aware behavior and duplicate protection.
 
-        payloads = shared_state[
-            "outreach_payloads"
-        ]
+        Retry lifecycle (comments):
+          Verifier
+            ↓
+          shared_state['retry_lead_ids']  # verifier queues per-lead retry IDs
+            ↓
+          Action Agent                      # this agent processes either retry_lead_ids or the full batch
+            ↓
+          execution_results merge           # Action merges only changed fields into execution_results
+            ↓
+          Verification                      # Verifier re-inspects execution_results and may request further retries
 
-        workflow_id = shared_state.get(
-            "workflow_id"
-        )
+        Key behaviors:
+        - Retry selection: if shared_state['retry_lead_ids'] exists and non-empty,
+          only those lead IDs are processed (retry flow). Otherwise process the full
+          selected_target_ids batch as before.
+        - Duplicate protection: before creating Email/Task/Meeting rows, check the DB
+          for an existing successful record for the same workflow_id + lead_id AND
+          the stable action identifier (email subject / task title / meeting title).
+          If found, skip creation to avoid duplicates.
+        - execution_results merging: nested fields are merged deeply so existing
+          nested metadata is preserved while updated fields are applied.
+        - Per-lead rollback: if any DB operation fails while processing a lead,
+          rollback the transaction for that lead, log the error, and continue with
+          remaining leads.
+        - Provider-based success: prefer provider_email_id (from provider API response)
+          as primary indicator of successful delivery when deciding duplication/success,
+          but do not expect a provider_email_id column in the Email model.
+        - Keep blocking calls (Resend) inside asyncio.to_thread(...) to preserve
+          asyncio compatibility for future timeouts.
+        """
 
-        await self.log(
-            (
-                "Starting controlled Resend action execution "
-                f"for {len(selected_ids)} leads..."
-            ),
-            log_callback,
-        )
+        # Parse retry_lead_ids defensively: convert each item individually and log invalid ones
+        retry_ids_raw = shared_state.get("retry_lead_ids") or []
+        retry_lead_ids: list[int] = []
+        if retry_ids_raw:
+            for rid in retry_ids_raw:
+                try:
+                    retry_lead_ids.append(int(rid))
+                except Exception:
+                    await self.log(f"Invalid retry_lead_id encountered and ignored: {rid}", log_callback, message_type="warning")
 
-        await self.log(
-            (
-                "TEST DELIVERY MODE: Generated outreach will "
-                "be submitted through the Resend API using a "
-                "provider test recipient. Synthetic CRM email "
-                "addresses will not receive messages."
-            ),
-            log_callback,
-            message_type="warning",
-        )
+        selected_ids = shared_state.get("leads", {}).get("selected_target_ids", []) or []
 
-        if "leads_retry_count" not in shared_state:
-            shared_state["leads_retry_count"] = {
-                str(lead_id): 0
-                for lead_id in selected_ids
-            }
+        if retry_lead_ids:
+            process_ids = retry_lead_ids
+            await self.log(f"Retry mode: processing retry lead IDs: {process_ids}", log_callback)
+        else:
+            process_ids = selected_ids
+            await self.log(f"Normal mode: processing selected target IDs: {process_ids}", log_callback)
 
-        execution_results = shared_state.get(
-            "execution_results",
-            {},
-        )
+        payloads = shared_state.get("outreach_payloads", {}) or {}
+        workflow_id = shared_state.get("workflow_id")
+        execution_results = shared_state.get("execution_results", {}) or {}
 
+        # Use module-level UTC now
         now = datetime.datetime.utcnow()
 
-        for lead_id in selected_ids:
-            lead = (
-                db.query(Lead)
-                .filter(Lead.id == lead_id)
-                .first()
-            )
-
-            if lead is None:
-                await self.log(
-                    (
-                        f"Lead {lead_id} was not found. "
-                        "Skipping."
-                    ),
-                    log_callback,
-                    message_type="warning",
-                )
-                continue
-
-            payload = payloads.get(
-                str(lead_id)
-            )
-
-            if payload is None:
-                await self.log(
-                    (
-                        "Outreach payload missing for "
-                        f"{lead.first_name}. Skipping."
-                    ),
-                    log_callback,
-                    message_type="warning",
-                )
-                continue
-
-            existing_result = execution_results.get(
-                str(lead_id)
-            )
-
-            if existing_result:
-                email_result = existing_result.get(
-                    "email_sent",
-                    {},
-                )
-
-                task_result = existing_result.get(
-                    "task_created",
-                    {},
-                )
-
-                meeting_result = existing_result.get(
-                    "meeting_scheduled",
-                    {},
-                )
-
-                if (
-                    email_result.get("status") == "success"
-                    and task_result.get("status") == "success"
-                    and meeting_result.get("status") == "success"
-                ):
-                    await self.log(
-                        (
-                            f"Lead {lead.first_name} already "
-                            "successfully processed. Skipping."
-                        ),
-                        log_callback,
-                    )
+        for lead_id in process_ids:
+            # Per-lead transaction/rollback protection
+            try:
+                lead = db.query(Lead).filter(Lead.id == lead_id).first()
+                if lead is None:
+                    await self.log(f"Lead {lead_id} was not found. Skipping.", log_callback, message_type="warning")
                     continue
 
-            await self.log(
-                (
-                    "Processing actions for "
-                    f"{lead.first_name} "
-                    f"{lead.last_name} "
-                    f"({lead.company})..."
-                ),
-                log_callback,
-            )
+                # Get payload (assumed to be validated upstream by Strategist)
+                raw_payload = payloads.get(str(lead_id)) or payloads.get(lead_id)
+                if raw_payload is None:
+                    await self.log(f"Outreach payload missing for {lead.first_name}. Skipping.", log_callback, message_type="warning")
+                    continue
 
-            email_subject = (
-                "[CRM TEST] "
-                + payload["email_draft"]["subject"]
-            )
+                # Safely extract fields with deterministic fallbacks (ActionAgent assumes validated payloads)
+                email_draft = raw_payload.get("email_draft", {}) or {}
+                email_subject_raw = email_draft.get("subject", "") or ""
+                email_body_raw = email_draft.get("body", "") or ""
 
-            email_body = (
-                "CONTROLLED CRM TEST DELIVERY\n"
-                "============================\n\n"
-                f"Synthetic Lead: "
-                f"{lead.first_name} {lead.last_name}\n"
-                f"Company: {lead.company}\n"
-                f"CRM Address: {lead.email}\n"
-                f"Workflow ID: {workflow_id}\n\n"
-                "Generated outreach content:\n\n"
-                f"{payload['email_draft']['body']}"
-            )
+                next_task_payload = raw_payload.get("next_task", {}) or {}
+                # Safe numeric parsing with defaults
+                try:
+                    next_task_due_days = int(next_task_payload.get("due_in_days", 3))
+                except Exception:
+                    next_task_due_days = 3
+                next_task_title = next_task_payload.get("title", "Follow up")
 
-            (
-                email_success,
-                provider_email_id,
-                email_error,
-            ) = await asyncio.to_thread(
-                send_resend_email,
-                subject=email_subject,
-                body=email_body,
-            )
+                meeting_slot_payload = raw_payload.get("meeting_slot", {}) or {}
+                try:
+                    meeting_duration = int(meeting_slot_payload.get("duration_minutes", 30))
+                except Exception:
+                    meeting_duration = 30
+                meeting_title = meeting_slot_payload.get("title", "Proposed meeting")
 
-            if email_success:
-                email_status = "sent"
-                email_sent_at = now
+                outreach_strategy = raw_payload.get("outreach_strategy", "standard_outreach")
 
-                await self.log(
-                    (
-                        "EMAIL API SUCCESS: Resend accepted "
-                        "the controlled test delivery. "
-                        "Provider email ID: "
-                        f"{provider_email_id}"
-                    ),
-                    log_callback,
-                )
+                # Existing execution result for this lead (may be empty)
+                existing_result = execution_results.get(str(lead_id), {})
+                existing_email = existing_result.get("email_sent", {})
+                existing_task = existing_result.get("task_created", {})
+                existing_meeting = existing_result.get("meeting_scheduled", {})
 
-            else:
-                email_status = "failed"
+                # If everything previously succeeded, skip processing this lead
+                if (
+                    existing_email.get("provider_email_id")
+                    or existing_email.get("status") == "success"
+                ) and existing_task.get("status") == "success" and existing_meeting.get("status") == "success":
+                    await self.log(f"Lead {lead.first_name} already successfully processed. Skipping.", log_callback)
+                    continue
+
+                await self.log(f"Processing actions for {lead.first_name} {lead.last_name} ({lead.company})...", log_callback)
+
+                # ---------------- Email duplicate detection ----------------
+                need_send_email = True
+                provider_email_id = existing_email.get("provider_email_id")
+                email_status = existing_email.get("status", "skipped")
                 email_sent_at = None
+                found_existing_email_row = None
 
-                await self.log(
-                    (
-                        "EMAIL API FAILURE: Resend rejected "
-                        "the controlled test delivery. "
-                        f"Error: {email_error}"
-                    ),
-                    log_callback,
-                    message_type="warning",
-                )
+                # If provider_email_id present in execution_results, consider it success (no send)
+                if provider_email_id:
+                    need_send_email = False
+                    email_status = "success"
+                else:
+                    # Optimized DB-level check: find a sent email with matching subject
+                    expected_subject = "[CRM TEST] " + email_subject_raw
+                    found_existing_email_row = db.query(Email).filter(
+                        Email.lead_id == lead.id,
+                        Email.workflow_id == workflow_id,
+                        Email.status == "sent",
+                        Email.subject == expected_subject,
+                    ).first()
 
-            new_email = Email(
-                lead_id=lead.id,
-                workflow_id=workflow_id,
-                recipient_email=(
-                    RESEND_TEST_RECIPIENT
-                ),
-                subject=email_subject,
-                body=email_body,
-                sent_at=email_sent_at,
-                status=email_status,
-                error_message=email_error,
-            )
+                    if found_existing_email_row:
+                        # Populate email metadata from row (no provider_email_id column assumed)
+                        email_status = "success"
+                        need_send_email = False
+                        email_sent_at = getattr(found_existing_email_row, "sent_at", None)
 
-            db.add(new_email)
-            db.flush()
+                new_email_row = None
+                email_error = None
 
-            task_status = "failed"
-            task_id = None
-
-            meeting_status = "failed"
-            meeting_id = None
-
-            if email_success:
-                due_date = (
-                    now
-                    + datetime.timedelta(
-                        days=payload[
-                            "next_task"
-                        ]["due_in_days"]
+                if need_send_email:
+                    # Build controlled test email content
+                    email_subject = "[CRM TEST] " + email_subject_raw
+                    email_body = (
+                        "CONTROLLED CRM TEST DELIVERY\n"
+                        "============================\n\n"
+                        f"Synthetic Lead: {lead.first_name} {lead.last_name}\n"
+                        f"Company: {lead.company}\n"
+                        f"CRM Address: {lead.email}\n"
+                        f"Workflow ID: {workflow_id}\n\n"
+                        "Generated outreach content:\n\n"
+                        f"{email_body_raw}"
                     )
-                )
 
-                new_task = Task(
-                    lead_id=lead.id,
-                    workflow_id=workflow_id,
-                    title=(
-                        payload["next_task"]["title"]
-                    ),
-                    description=(
-                        "Automated CRM task based on "
-                        "generated outreach strategy. "
-                        f"Strategy: "
-                        f"{payload['outreach_strategy']}"
-                    ),
-                    due_date=due_date,
-                    priority="high",
-                    status="pending",
-                )
-
-                db.add(new_task)
-                db.flush()
-
-                task_status = "success"
-                task_id = str(new_task.id)
-
-                await self.log(
-                    (
-                        "TASK SUCCESS: CRM follow-up task "
-                        f"created: '{new_task.title}'."
-                    ),
-                    log_callback,
-                )
-
-                start_time = (
-                    now
-                    + datetime.timedelta(
-                        days=5,
-                        hours=3,
+                    # Execute email send in a thread (preserve asyncio compatibility)
+                    email_success, provider_email_id, email_error = await asyncio.to_thread(
+                        send_resend_email, email_subject, email_body
                     )
-                )
 
-                end_time = (
-                    start_time
-                    + datetime.timedelta(
-                        minutes=payload[
-                            "meeting_slot"
-                        ]["duration_minutes"]
+                    if email_success:
+                        email_status = "success"
+                        email_sent_at = now
+                        await self.log(f"EMAIL API SUCCESS: Provider email ID: {provider_email_id}", log_callback)
+                    else:
+                        email_status = "failed"
+                        email_sent_at = None
+                        await self.log(f"EMAIL API FAILURE: Error: {email_error}", log_callback, message_type="warning")
+
+                    # Persist email attempt row (Email model does not include provider_email_id column)
+                    new_email_row = Email(
+                        lead_id=lead.id,
+                        workflow_id=workflow_id,
+                        recipient_email=RESEND_TEST_RECIPIENT,
+                        subject=email_subject,
+                        body=email_body,
+                        sent_at=email_sent_at,
+                        status=("sent" if email_success else "failed"),
+                        error_message=(email_error if email_error else None),
                     )
-                )
+                    db.add(new_email_row)
+                    db.flush()
 
-                new_meeting = Meeting(
-                    lead_id=lead.id,
-                    workflow_id=workflow_id,
-                    title=(
-                        payload["meeting_slot"]["title"]
-                    ),
-                    start_time=start_time,
-                    end_time=end_time,
-                    meeting_link=(
-                        "test-calendar://"
-                        f"{workflow_id}/{lead.id}"
-                    ),
-                    status="test_proposal",
-                )
+                # ---------------- Task duplicate detection ----------------
+                task_status = existing_task.get("status", "failed")
+                task_id = existing_task.get("id")
+                if email_status == "success":
+                    # DB-level check: existing task with same workflow/lead/title
+                    existing_task_row = db.query(Task).filter(
+                        Task.lead_id == lead.id,
+                        Task.workflow_id == workflow_id,
+                        Task.title == next_task_title,
+                    ).first()
+                    if existing_task_row and existing_task_row.status in ("pending", "success"):
+                        await self.log(f"Existing Task found for lead {lead.id} (task id={existing_task_row.id}). Skipping task creation.", log_callback)
+                        task_status = "success"
+                        task_id = str(existing_task_row.id)
+                    else:
+                        due_date = now + datetime.timedelta(days=next_task_due_days)
+                        new_task = Task(
+                            lead_id=lead.id,
+                            workflow_id=workflow_id,
+                            title=next_task_title,
+                            description=f"Automated CRM task based on generated outreach strategy. Strategy: {outreach_strategy}",
+                            due_date=due_date,
+                            priority="high",
+                            status="pending",
+                        )
+                        db.add(new_task)
+                        db.flush()
+                        task_status = "success"
+                        task_id = str(new_task.id)
+                        await self.log(f"TASK SUCCESS: CRM follow-up task created: '{new_task.title}'.", log_callback)
+                else:
+                    await self.log("DOWNSTREAM ACTIONS SKIPPED: Email not successful; skipping task and meeting.", log_callback, message_type="warning")
 
-                db.add(new_meeting)
-                db.flush()
+                # ---------------- Meeting duplicate detection ----------------
+                meeting_status = existing_meeting.get("status", "failed")
+                meeting_id = existing_meeting.get("id")
+                if email_status == "success":
+                    existing_meeting_row = db.query(Meeting).filter(
+                        Meeting.lead_id == lead.id,
+                        Meeting.workflow_id == workflow_id,
+                        Meeting.title == meeting_title,
+                    ).first()
+                    if existing_meeting_row and existing_meeting_row.status in ("test_proposal", "scheduled", "confirmed"):
+                        await self.log(f"Existing Meeting found for lead {lead.id} (meeting id={existing_meeting_row.id}). Skipping meeting creation.", log_callback)
+                        meeting_status = "success"
+                        meeting_id = str(existing_meeting_row.id)
+                    else:
+                        start_time = now + datetime.timedelta(days=5, hours=3)
+                        end_time = start_time + datetime.timedelta(minutes=meeting_duration)
+                        new_meeting = Meeting(
+                            lead_id=lead.id,
+                            workflow_id=workflow_id,
+                            title=meeting_title,
+                            start_time=start_time,
+                            end_time=end_time,
+                            meeting_link=f"test-calendar://{workflow_id}/{lead.id}",
+                            status="test_proposal",
+                        )
+                        db.add(new_meeting)
+                        db.flush()
+                        meeting_status = "success"
+                        meeting_id = str(new_meeting.id)
+                        await self.log("MEETING TEST PROPOSAL: CRM meeting proposal created.", log_callback)
 
-                meeting_status = "success"
-                meeting_id = str(new_meeting.id)
+                # Build the per-lead update dict (only fields that are meaningful)
+                lead_result_update = {
+                    "email_sent": {
+                        "status": email_status,
+                        "id": str(new_email_row.id) if new_email_row and getattr(new_email_row, "id", None) else existing_email.get("id"),
+                        "provider_email_id": provider_email_id or existing_email.get("provider_email_id"),
+                        "error": None if email_status == "success" else (existing_email.get("error") if existing_email.get("error") else email_error),
+                        "crm_recipient": lead.email,
+                        "delivery_recipient": RESEND_TEST_RECIPIENT,
+                        "provider": "resend",
+                        "execution_mode": "controlled_test",
+                    },
+                    "task_created": {
+                        "status": task_status,
+                        "id": task_id,
+                        "execution_mode": "database",
+                    },
+                    "meeting_scheduled": {
+                        "status": meeting_status,
+                        "id": meeting_id,
+                        "execution_mode": "test_proposal",
+                    },
+                }
 
-                await self.log(
-                    (
-                        "MEETING TEST PROPOSAL: CRM meeting "
-                        "proposal created. No external calendar "
-                        "event was scheduled."
-                    ),
-                    log_callback,
-                )
+                # Deep-merge only updated fields into existing_result so nested metadata is preserved
+                merged_lead_result = _deep_merge_dicts(existing_result.copy(), lead_result_update)
+                execution_results[str(lead_id)] = merged_lead_result
 
-            else:
-                await self.log(
-                    (
-                        "DOWNSTREAM ACTIONS SKIPPED: Email API "
-                        "submission failed, so task and meeting "
-                        "actions were not created."
-                    ),
-                    log_callback,
-                    message_type="warning",
-                )
+                # Commit per-lead progress to persist partial results and enable safe retries
+                db.commit()
 
-            execution_results[str(lead_id)] = {
-                "email_sent": {
-                    "status": (
-                        "success"
-                        if email_success
-                        else "failed"
-                    ),
-                    "id": str(new_email.id),
-                    "provider_email_id": (
-                        provider_email_id
-                    ),
-                    "error": email_error,
-                    "crm_recipient": lead.email,
-                    "delivery_recipient": (
-                        RESEND_TEST_RECIPIENT
-                    ),
-                    "provider": "resend",
-                    "execution_mode": (
-                        "controlled_test"
-                    ),
-                },
-                "task_created": {
-                    "status": task_status,
-                    "id": task_id,
-                    "execution_mode": "database",
-                },
-                "meeting_scheduled": {
-                    "status": meeting_status,
-                    "id": meeting_id,
-                    "execution_mode": (
-                        "test_proposal"
-                    ),
-                },
-            }
+            except Exception as lead_exc:
+                # Per-lead rollback to avoid partial DB state leaking across leads
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                await self.log(f"Error processing lead {lead_id}: {lead_exc}", log_callback, message_type="error")
+                # Continue with next lead despite the error
+                continue
 
-        db.commit()
+        # Persist merged results and mark actions stage complete
+        shared_state["execution_results"] = execution_results
+        shared_state.setdefault("pipeline_stages", {})["actions_completed"] = True
 
-        shared_state["execution_results"] = (
-            execution_results
-        )
+        await self.log("Controlled Resend action execution completed.", log_callback)
 
-        shared_state["pipeline_stages"][
-            "actions_completed"
-        ] = True
-
-        await self.log(
-            (
-                "Controlled Resend action execution "
-                "completed."
-            ),
-            log_callback,
-        )
+        # Remove stale retry metadata so it doesn't influence future runs
+        shared_state.pop("retry_lead_ids", None)
 
         return shared_state
