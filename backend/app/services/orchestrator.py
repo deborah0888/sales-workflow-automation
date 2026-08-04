@@ -1,13 +1,13 @@
 import asyncio
 import time
 import datetime
-from typing import Optional
+from typing import Optional, Dict
 from sqlalchemy.orm import Session
 from app.database.connection import SessionLocal
 from app.database.models import Workflow, WorkflowStep
 from app.services.notification import manager
 
-# Import agents
+# Import agents (instantiation is deferred to build_agent_registry)
 from app.agents.planner import PlannerAgent
 from app.agents.prioritizer import PrioritizerAgent
 from app.agents.strategist import StrategistAgent
@@ -15,16 +15,7 @@ from app.agents.action import ActionAgent
 from app.agents.verifier import VerifierAgent
 from app.agents.janitor import JanitorAgent
 
-# Deterministic agent registry and default routing
-AGENTS = {
-    "planner": PlannerAgent(),
-    "prioritizer": PrioritizerAgent(),
-    "strategist": StrategistAgent(),
-    "action": ActionAgent(),
-    "verifier": VerifierAgent(),
-    "crm_janitor": JanitorAgent(),
-}
-
+# Deterministic default routing (static)
 DEFAULT_NEXT = {
     "planner": "prioritizer",
     "prioritizer": "strategist",
@@ -33,6 +24,22 @@ DEFAULT_NEXT = {
     "verifier": "crm_janitor",
     "crm_janitor": None,
 }
+
+
+def build_agent_registry() -> Dict[str, object]:
+    """Instantiate and return the agent registry.
+
+    Agents are created per-run to avoid shared mutable state across
+    concurrent orchestrations.
+    """
+    return {
+        "planner": PlannerAgent(),
+        "prioritizer": PrioritizerAgent(),
+        "strategist": StrategistAgent(),
+        "action": ActionAgent(),
+        "verifier": VerifierAgent(),
+        "crm_janitor": JanitorAgent(),
+    }
 
 
 async def run_workflow_orchestration(workflow_id: str, main_loop: asyncio.AbstractEventLoop = None):
@@ -105,28 +112,31 @@ async def run_workflow_orchestration(workflow_id: str, main_loop: asyncio.Abstra
             "pipeline_stages": {}
         }
 
+        # Build per-run agent registry
+        registry = build_agent_registry()
+
         # Start execution at the planner
         current_agent_key: Optional[str] = "planner"
 
         # Run until there is no next agent
         while current_agent_key is not None:
-            if current_agent_key not in AGENTS:
+            if current_agent_key not in registry:
                 await log_callback("System", "error", f"Unknown agent key in registry: {current_agent_key}. Aborting workflow.")
                 workflow.status = "failed"
                 db.commit()
                 return
 
-            agent_instance = AGENTS[current_agent_key]
+            agent_instance = registry[current_agent_key]
             agent_name = agent_instance.name
 
-            # Create step record
+            # Create step record; keep retry_count at 0 until verifier/action handle per-lead retry bookkeeping
             step_db = WorkflowStep(
                 workflow_id=workflow_id,
                 agent_name=agent_name,
                 status="running",
                 input_data=shared_state.copy(),
                 started_at=datetime.datetime.utcnow(),
-                retry_count=shared_state.get("leads_retry_count", {}).get("global", 0)
+                retry_count=0,
             )
             db.add(step_db)
             db.commit()
@@ -171,10 +181,15 @@ async def run_workflow_orchestration(workflow_id: str, main_loop: asyncio.Abstra
 
             if current_agent_key == "verifier":
                 # Verification is the only agent allowed to request an alternate route.
-                if declared_next == "action":
-                    # Explicit verifier next_agent request accepted
-                    next_agent_key = "action"
-                    await log_callback("System", "info", "Verifier requested explicit routing to Action Agent.")
+                if declared_next is not None:
+                    # Only accept an explicit request to route back to action
+                    if declared_next == "action" and declared_next in registry:
+                        next_agent_key = "action"
+                        await log_callback("System", "info", "Verifier requested explicit routing to Action Agent.")
+                    else:
+                        # Invalid or unauthorized next_agent requested by verifier
+                        await log_callback("System", "warning", f"Verifier attempted to route to invalid or unauthorized agent: '{declared_next}'. Ignoring and using default routing.")
+                        next_agent_key = DEFAULT_NEXT.get(current_agent_key)
                 elif shared_state.get("retry_required"):
                     # Backwards-compat: verifier may request retry using retry_required flag
                     next_agent_key = "action"
@@ -189,70 +204,22 @@ async def run_workflow_orchestration(workflow_id: str, main_loop: asyncio.Abstra
                 next_agent_key = DEFAULT_NEXT.get(current_agent_key)
 
             # Clear any declared next_agent to avoid accidental reuse on subsequent steps
-            if "next_agent" in shared_state:
-                try:
-                    del shared_state["next_agent"]
-                except Exception:
-                    shared_state.pop("next_agent", None)
+            shared_state.pop("next_agent", None)
 
             # Advance to next agent
             current_agent_key = next_agent_key
 
-        # Workflow completed (no next agent)
-        await broadcast("System", "step_change", "CRM Janitor Agent")
-        # The CRM Janitor's successful completion is treated as finalization in previous code.
-        # If the last agent executed was crm_janitor it will have already updated workflow.shared_state.
-        # If crm_janitor was never reached (edge case), run it now for cleanup.
-        if "crm_janitor" in AGENTS:
-            # Check if the last step was already the janitor by inspecting workflow.shared_state/pipeline_stages
-            last_agent_executed = workflow.shared_state.get("last_agent") if isinstance(workflow.shared_state, dict) else None
-            if last_agent_executed != AGENTS["crm_janitor"].name:
-                # Execute janitor as finalization step
-                janitor = AGENTS["crm_janitor"]
-                step_db = WorkflowStep(
-                    workflow_id=workflow_id,
-                    agent_name=janitor.name,
-                    status="running",
-                    input_data=shared_state.copy(),
-                    started_at=datetime.datetime.utcnow(),
-                    retry_count=0
-                )
-                db.add(step_db)
-                db.commit()
+        # End of agent walk. The deterministic routing graph ensures crm_janitor is executed
+        # as one of the steps in the loop. Mark the workflow completed and broadcast the event.
+        workflow.status = "completed"
+        workflow.shared_state = shared_state
+        db.commit()
 
-                start_time = time.time()
-                try:
-                    shared_state = await janitor.execute(db, shared_state, log_callback)
-                    execution_time = time.time() - start_time
-
-                    step_db.status = "completed"
-                    step_db.completed_at = datetime.datetime.utcnow()
-                    step_db.execution_time_seconds = float(execution_time)
-                    step_db.output_data = shared_state.copy()
-
-                    workflow.shared_state = shared_state
-                    workflow.status = "completed"
-                    db.commit()
-
-                    await broadcast("System", "workflow_completed", "Success")
-
-                except Exception as janitor_err:
-                    execution_time = time.time() - start_time
-                    step_db.status = "failed"
-                    step_db.completed_at = datetime.datetime.utcnow()
-                    step_db.execution_time_seconds = float(execution_time)
-                    step_db.logs = (step_db.logs or "") + f"\nCRITICAL ERROR: {janitor_err}\n"
-
-                    workflow.status = "partial_success"
-                    db.commit()
-
-                    await log_callback(janitor.name, "error", f"Janitor failed: {janitor_err}")
-                    await broadcast("System", "workflow_partial_success", str(janitor_err))
-        else:
-            # No janitor registered; mark workflow completed
-            workflow.status = "completed"
-            db.commit()
-            await broadcast("System", "workflow_completed", "Success")
+        await broadcast(
+            "System",
+            "workflow_completed",
+            "Workflow completed successfully."
+        )
 
     except Exception as e:
         print(f"Orchestration fatal pipeline crash: {e}")
