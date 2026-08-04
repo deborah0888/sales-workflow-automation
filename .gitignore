@@ -1,0 +1,33 @@
+
+# Python virtual environments
+venv/
+venv_new/
+backend/venv/
+backend/venv_new/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Environment
+.env
+
+# Node
+node_modules/
+dist/
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Vector database (optional)
+backend/vector_db/
+
+# OS
+.DS_Store
+Thumbs.db
