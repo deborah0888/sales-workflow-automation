@@ -2,7 +2,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
-from app.api import leads, workflows, statistics
+from app.api import leads, workflows, statistics, meetings
 from app.database.connection import engine, Base
 
 # Create tables automatically at start if they do not exist
@@ -38,6 +38,7 @@ app.add_middleware(
 app.include_router(leads.router)
 app.include_router(workflows.router)
 app.include_router(statistics.router)
+app.include_router(meetings.router)
 
 @app.get("/")
 def read_root():

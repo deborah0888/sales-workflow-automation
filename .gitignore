@@ -28,6 +28,9 @@ dist/
 # Vector database (optional)
 backend/vector_db/
 
+# Generated calendar invites (created only after human approval)
+backend/generated_invites/
+
 # OS
 .DS_Store
 Thumbs.db

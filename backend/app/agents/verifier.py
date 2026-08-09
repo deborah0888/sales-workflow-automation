@@ -17,6 +17,12 @@ class VerifierAgent(BaseAgent):
         "proposal",
         "scheduled",
         "confirmed",
+        # Phase 3: a meeting proposal awaiting human review, or one a human
+        # has already reviewed, is a normal outcome — not a verifier failure.
+        # Only "failed" (e.g. an unrecoverable .ics generation error) should
+        # be flagged for retry.
+        "pending_approval",
+        "rejected",
     }
 
     def __init__(self):

@@ -7,6 +7,7 @@ import LeadTable from './components/LeadTable';
 import ReportViewer from './components/ReportViewer';
 import KpiBar from './components/KpiBar';
 import ParticleField from './components/ParticleField';
+import ApprovalsPanel from './components/ApprovalsPanel';
 
 const AGENT_KEYS = [
   "Planner Agent",
@@ -34,6 +35,7 @@ export default function App() {
   const [activeStep, setActiveStep] = useState(null);
   const [stepStatuses, setStepStatuses] = useState({});
   const [janitorReport, setJanitorReport] = useState("");
+  const [approvalsRefreshSignal, setApprovalsRefreshSignal] = useState(0);
 
   // New: per-agent reasoning trails + timings for the redesigned pipeline cards
   const [agentLogs, setAgentLogs] = useState({});
@@ -221,6 +223,7 @@ export default function App() {
           socket.close();
           fetchFinalReport(wfId);
           refreshData();
+          setApprovalsRefreshSignal(prev => prev + 1);
         }
 
         if (payload.type === "workflow_failed") {
@@ -367,6 +370,12 @@ export default function App() {
               stepStatuses={stepStatuses}
               agentLogs={agentLogs}
               agentTimings={agentTimings}
+            />
+
+            {/* Human-in-the-loop meeting approvals (Phase 3) */}
+            <ApprovalsPanel
+              refreshSignal={approvalsRefreshSignal}
+              onDecision={() => { refreshData(); setApprovalsRefreshSignal(prev => prev + 1); }}
             />
 
             {/* Split screen: Live console (left/console) + Execution timeline (right) */}

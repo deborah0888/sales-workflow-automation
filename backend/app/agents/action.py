@@ -5,7 +5,6 @@ import datetime
 from typing import Any
 
 import resend
-from app.services.calendar_invite import create_calendar_invite
 from sqlalchemy.orm import Session
 
 from app.agents.base import BaseAgent
@@ -181,10 +180,15 @@ class ActionAgent(BaseAgent):
                 existing_meeting = existing_result.get("meeting_scheduled", {})
 
                 # If everything previously succeeded, skip processing this lead
+                # A meeting proposal counts as "already handled" once it's created and
+                # awaiting/has received a human decision. Only "rejected" is excluded, so a
+                # rejected proposal can be re-proposed on a future run (see Requirement: allow
+                # another slot to be proposed later).
+                MEETING_HANDLED_STATUSES = {"success", "pending_approval", "approved", "scheduled"}
                 if (
                     existing_email.get("provider_email_id")
                     or existing_email.get("status") == "success"
-                ) and existing_task.get("status") == "success" and existing_meeting.get("status") == "success":
+                ) and existing_task.get("status") == "success" and existing_meeting.get("status") in MEETING_HANDLED_STATUSES:
                     await self.log(f"Lead {lead.first_name} already successfully processed. Skipping.", log_callback)
                     continue
 
@@ -295,7 +299,10 @@ class ActionAgent(BaseAgent):
                 else:
                     await self.log("DOWNSTREAM ACTIONS SKIPPED: Email not successful; skipping task and meeting.", log_callback, message_type="warning")
 
-                # ---------------- Meeting duplicate detection ----------------
+                # ---------------- Meeting proposal (Phase 3: approval-gated) ----------------
+                # Action Agent creates a PENDING_APPROVAL proposal only. It must NOT call
+                # create_calendar_invite() here — that happens later, from the approval API,
+                # only after a human approves (see api/meetings.py).
                 meeting_status = existing_meeting.get("status", "failed")
                 meeting_id = existing_meeting.get("id")
                 ics_file = existing_meeting.get("ics_file")
@@ -308,12 +315,19 @@ class ActionAgent(BaseAgent):
                         Meeting.workflow_id == workflow_id,
                         Meeting.title == meeting_title,
                     ).first()
-                    if existing_meeting_row and existing_meeting_row.status in ("test_proposal", "scheduled", "confirmed"):
-                        await self.log(f"Existing Meeting found for lead {lead.id} (meeting id={existing_meeting_row.id}). Skipping meeting creation.", log_callback)
-                        meeting_status = "success"
+                    # A proposal already exists and hasn't been rejected/failed: don't create
+                    # a duplicate. (Rejected/failed proposals fall through so a fresh slot can
+                    # be proposed.)
+                    if existing_meeting_row and existing_meeting_row.status in ("pending_approval", "scheduled", "confirmed"):
+                        await self.log(f"Existing Meeting proposal found for lead {lead.id} (meeting id={existing_meeting_row.id}, status={existing_meeting_row.status}). Skipping.", log_callback)
+                        meeting_status = existing_meeting_row.status
                         meeting_id = str(existing_meeting_row.id)
-                        ics_file = existing_meeting.get("ics_file")
-                        download_name = existing_meeting.get("download_name")
+                        ics_file = existing_meeting_row.ics_file
+                        download_name = existing_meeting_row.download_name
+                        # Store as ISO strings, not raw datetime objects: shared_state gets
+                        # persisted to a JSON column and raw datetimes aren't JSON-serializable.
+                        meeting_start_time = existing_meeting_row.start_time.isoformat() if existing_meeting_row.start_time else None
+                        meeting_end_time = existing_meeting_row.end_time.isoformat() if existing_meeting_row.end_time else None
                     else:
                         start_time = now + datetime.timedelta(days=5, hours=3)
                         end_time = start_time + datetime.timedelta(minutes=meeting_duration)
@@ -323,42 +337,25 @@ class ActionAgent(BaseAgent):
                             title=meeting_title,
                             start_time=start_time,
                             end_time=end_time,
-                            meeting_link=f"test-calendar://{workflow_id}/{lead.id}",
-                            status="test_proposal",
+                            timezone=settings.DEFAULT_MEETING_TIMEZONE if hasattr(settings, "DEFAULT_MEETING_TIMEZONE") else "UTC",
+                            meeting_link=None,
+                            status="pending_approval",
+                            approval_reason=f"Recommended based on the lead's outreach strategy: {outreach_strategy}",
                         )
                         db.add(new_meeting)
                         db.flush()
-                        meeting_status = "success"
+                        meeting_status = "pending_approval"
                         meeting_id = str(new_meeting.id)
-                        meeting_start_time = start_time
-                        meeting_end_time = end_time
+                        # ISO strings for the same JSON-serializability reason as above.
+                        meeting_start_time = start_time.isoformat()
+                        meeting_end_time = end_time.isoformat()
 
-                        # Generate .ics calendar file
-                        try:
-                            calendar_result = create_calendar_invite(
-                                lead_name=f"{lead.first_name} {lead.last_name}",
-                                lead_email=lead.email,
-                                meeting_title=meeting_title,
-                                meeting_description=f"Automated sales meeting proposal.\n\nWorkflow: {workflow_id}\nStrategy: {outreach_strategy}",
-                                start_datetime=start_time,
-                                duration_minutes=meeting_duration,
-                                workflow_id=str(workflow_id),
-                                lead_id=str(lead.id),
-                            )
+                        await self.log(
+                            f"MEETING PROPOSAL CREATED (awaiting approval): '{meeting_title}' at {start_time.isoformat()}.",
+                            log_callback,
+                        )
 
-                            if calendar_result.get("success"):
-                                ics_file = calendar_result.get("ics_file")
-                                download_name = calendar_result.get("download_name")
-                                meeting_start_time = calendar_result.get("start_time")
-                                meeting_end_time = calendar_result.get("end_time")
-                                await self.log("CALENDAR INVITE SUCCESS: ICS meeting invitation created.", log_callback)
-                            else:
-                                error_msg = calendar_result.get("error", "Unknown error")
-                                await self.log(f"ICS generation failed: {error_msg}. Continuing with meeting proposal.", log_callback, message_type="warning")
-                        except Exception as ics_exc:
-                            await self.log(f"ICS generation exception: {ics_exc}. Continuing with meeting proposal.", log_callback, message_type="warning")
-
-                        await self.log("MEETING TEST PROPOSAL: CRM meeting proposal created.", log_callback)
+                # ---------------- Meeting proposal (Phase 3: approval-gated) [END] ----------------
 
                 # Build the per-lead update dict (only fields that are meaningful)
                 lead_result_update = {
@@ -384,7 +381,7 @@ class ActionAgent(BaseAgent):
                         "download_name": download_name,
                         "start_time": meeting_start_time or (existing_meeting.get("start_time") if existing_meeting else None),
                         "end_time": meeting_end_time or (existing_meeting.get("end_time") if existing_meeting else None),
-                        "execution_mode": "test_proposal",
+                        "execution_mode": "pending_approval",
                     },
                 }
 

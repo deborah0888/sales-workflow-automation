@@ -73,7 +73,7 @@ class JanitorAgent(BaseAgent):
                 updated_count += 1
                 
                 action_status = "[OK] Dispatched"
-                details = f"Email: '{subject}', Task and Calendar link generated."
+                details = f"Email: '{subject}', meeting proposal awaiting approval." if result.get("meeting_scheduled", {}).get("status") == "pending_approval" else f"Email: '{subject}'."
             else:
                 action_status = "[FAIL] Failed"
                 details = f"Outreach aborted: {result['email_sent'].get('error', 'unknown error')}"
@@ -90,6 +90,25 @@ class JanitorAgent(BaseAgent):
                 report_lines.append(f"- **Task for {company_name}:** '{task.title}' due by {task.due_date.strftime('%Y-%m-%d')}")
         else:
             report_lines.append("No follow-up tasks were created.")
+
+        # Phase 3: surface meetings still awaiting human approval, so a run's
+        # summary makes clear that scheduling isn't finished automatically.
+        report_lines.append("\n## Meetings Awaiting Approval")
+        pending_meetings = (
+            db.query(Meeting)
+            .filter(Meeting.workflow_id == shared_state.get("workflow_id"), Meeting.status == "pending_approval")
+            .all()
+        )
+        if pending_meetings:
+            for meeting in pending_meetings:
+                lead = db.query(Lead).filter(Lead.id == meeting.lead_id).first()
+                company_name = lead.company if lead is not None else "(lead deleted)"
+                report_lines.append(
+                    f"- **{company_name}:** '{meeting.title}' proposed for "
+                    f"{meeting.start_time.strftime('%Y-%m-%d %H:%M')} {meeting.timezone} — pending approval."
+                )
+        else:
+            report_lines.append("No meetings are currently pending approval.")
 
         db.commit()
 

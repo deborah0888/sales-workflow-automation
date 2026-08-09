@@ -154,9 +154,22 @@ class Meeting(Base):
     title = Column(String(255), nullable=False)
     start_time = Column(DateTime(timezone=True), nullable=False)
     end_time = Column(DateTime(timezone=True), nullable=False)
+    timezone = Column(String(100), default="UTC")  # IANA tz, e.g. "America/Los_Angeles"
     meeting_link = Column(String(255))
-    status = Column(String(50), default="scheduled")  # scheduled, cancelled, completed
+    # scheduled, cancelled, completed (legacy/original values) +
+    # pending_approval, rejected, failed (Phase 3 human-approval flow).
+    # "scheduled" is reused as the terminal "approved + .ics created" state.
+    status = Column(String(50), default="scheduled")
     created_at = Column(DateTime(timezone=True), default=datetime.datetime.utcnow)
+
+    # --- Phase 3: Human-in-the-loop approval fields ---
+    approval_reason = Column(Text)  # why the Strategist proposed this slot, shown in approval UI
+    approved_at = Column(DateTime(timezone=True))
+    rejected_at = Column(DateTime(timezone=True))
+    ics_file = Column(String(500))       # path to generated .ics, set only after approval
+    download_name = Column(String(255))
+    calendar_error = Column(Text)        # set if create_calendar_invite() fails after approval
+    calendar_retry_count = Column(Integer, default=0)
 
     # Relationships
     lead = relationship("Lead", back_populates="meetings")
