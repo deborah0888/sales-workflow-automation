@@ -62,5 +62,13 @@ class Settings(BaseSettings):
     RESEND_API_KEY: Optional[str] = None
     TEST_RECIPIENT_EMAIL: Optional[str] = None
 
+    # Meeting Proposal Settings
+    # How many business days out (from now) to propose a meeting at minimum.
+    MEETING_PROPOSAL_DAYS_OUT: int = 2
+    # The local hour (24h, 0-23) meetings are proposed at.
+    MEETING_PROPOSAL_HOUR: int = 10
+    # IANA timezone name used to interpret MEETING_PROPOSAL_HOUR and to skip weekends.
+    DEFAULT_MEETING_TIMEZONE: str = "UTC"
+
 
 settings = Settings()
