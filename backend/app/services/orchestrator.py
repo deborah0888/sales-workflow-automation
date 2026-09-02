@@ -14,6 +14,7 @@ from app.agents.strategist import StrategistAgent
 from app.agents.action import ActionAgent
 from app.agents.verifier import VerifierAgent
 from app.agents.janitor import JanitorAgent
+from app.agents.reporter import ReporterAgent
 
 # Deterministic default routing (static)
 DEFAULT_NEXT = {
@@ -23,6 +24,7 @@ DEFAULT_NEXT = {
     "action": "verifier",
     "verifier": "crm_janitor",
     "crm_janitor": None,
+    "reporter": None,
 }
 
 
@@ -39,6 +41,7 @@ def build_agent_registry() -> Dict[str, object]:
         "action": ActionAgent(),
         "verifier": VerifierAgent(),
         "crm_janitor": JanitorAgent(),
+        "reporter": ReporterAgent(),
     }
 
 
@@ -196,6 +199,15 @@ async def run_workflow_orchestration(workflow_id: str, main_loop: asyncio.Abstra
                     await log_callback("System", "info", "Verifier requested retry (retry_required). Routing back to Action Agent.")
                 else:
                     next_agent_key = DEFAULT_NEXT.get(current_agent_key)
+            elif current_agent_key == "planner" and shared_state.get("intent") == "report":
+                # Planner is the only agent allowed to redirect the pipeline
+                # to the read-only Reporter Agent, and only via the narrow
+                # "intent" flag (not the generic next_agent override), so a
+                # read-only classification can never send outreach/schedule
+                # meetings/etc. All other planner outputs fall through to
+                # the normal deterministic pipeline routing below.
+                next_agent_key = "reporter"
+                await log_callback("System", "info", "Planner classified this as a read-only report request. Routing directly to Reporter Agent.")
             else:
                 # For all other agents, ignore any declared next_agent and follow default routing.
                 if declared_next is not None:
