@@ -22,6 +22,8 @@ class PendingMeetingResponse(BaseModel):
     ics_file: Optional[str] = None
     download_name: Optional[str] = None
     calendar_error: Optional[str] = None
+    invite_email_sent: Optional[bool] = None
+    invite_email_error: Optional[str] = None
 
     class Config:
         from_attributes = True

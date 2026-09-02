@@ -32,7 +32,9 @@ Important rules:
 5. Keep the email concise and professional.
 6. The email body must be under 130 words.
 7. Do not use Markdown.
-8. Return only valid JSON.
+8. Sign the email off as "Best regards,\nSalesFlow Team" — never use
+   a placeholder like [Your Name] or invent a person's name.
+9. Return only valid JSON.
 
 Use exactly this JSON structure:
 

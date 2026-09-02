@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.agents.base import BaseAgent
 from app.config import settings
 from app.database.models import Email, Lead, Meeting, Task
+from app.services.scheduling import compute_next_meeting_slot
 
 RESEND_TEST_RECIPIENT = settings.TEST_RECIPIENT_EMAIL
 RESEND_FROM_ADDRESS = "Sales Workflow <onboarding@resend.dev>"
@@ -329,7 +330,7 @@ class ActionAgent(BaseAgent):
                         meeting_start_time = existing_meeting_row.start_time.isoformat() if existing_meeting_row.start_time else None
                         meeting_end_time = existing_meeting_row.end_time.isoformat() if existing_meeting_row.end_time else None
                     else:
-                        start_time = now + datetime.timedelta(days=5, hours=3)
+                        start_time = compute_next_meeting_slot(now=now)
                         end_time = start_time + datetime.timedelta(minutes=meeting_duration)
                         new_meeting = Meeting(
                             lead_id=lead.id,

@@ -6,14 +6,19 @@ from typing import List
 from uuid import UUID
 
 from app.database.connection import get_db
-from app.database.models import Meeting
+from app.database.models import Email, Meeting
 from app.schemas.meeting import PendingMeetingResponse
 from app.services.calendar_invite import create_calendar_invite
+from app.services.email import send_meeting_invite_email
 
 router = APIRouter(prefix="/api/meetings", tags=["Meetings"])
 
 
-def _to_response(meeting: Meeting) -> PendingMeetingResponse:
+def _to_response(
+    meeting: Meeting,
+    invite_email_sent: bool | None = None,
+    invite_email_error: str | None = None,
+) -> PendingMeetingResponse:
     lead = meeting.lead
     return PendingMeetingResponse(
         id=meeting.id,
@@ -30,6 +35,8 @@ def _to_response(meeting: Meeting) -> PendingMeetingResponse:
         ics_file=meeting.ics_file,
         download_name=meeting.download_name,
         calendar_error=meeting.calendar_error,
+        invite_email_sent=invite_email_sent,
+        invite_email_error=invite_email_error,
     )
 
 
@@ -108,7 +115,46 @@ def approve_meeting(meeting_id: UUID, db: Session = Depends(get_db)):
 
     db.commit()
     db.refresh(meeting)
-    return _to_response(meeting)
+
+    # Email the .ics invite to the lead. Best-effort: the meeting is already
+    # approved/scheduled at this point, so a failure here is recorded but
+    # does not roll back the approval or block the response.
+    success, provider_email_id, error = send_meeting_invite_email(
+        lead_name=f"{lead.first_name} {lead.last_name}",
+        lead_email=lead.email,
+        meeting_title=meeting.title,
+        start_time_display=meeting.start_time.strftime("%A, %B %d %Y at %H:%M UTC"),
+        ics_file_path=meeting.ics_file,
+        ics_filename=meeting.download_name or "meeting.ics",
+    )
+    invite_email_sent = success
+    invite_email_error = error
+
+    if success:
+        print(
+            f"[Meetings API] Invite email sent for meeting {meeting.id} "
+            f"(Resend ID: {provider_email_id}) to TEST_RECIPIENT_EMAIL "
+            f"(intended lead: {lead.email})."
+        )
+    else:
+        print(
+            f"[Meetings API] Invite email FAILED for meeting {meeting.id}: {error}"
+        )
+
+    email_record = Email(
+        lead_id=meeting.lead_id,
+        workflow_id=meeting.workflow_id,
+        recipient_email=lead.email,
+        subject=f"Meeting Confirmed: {meeting.title}",
+        body=f"Calendar invite ({meeting.download_name}) for '{meeting.title}'.",
+        status="sent" if success else "failed",
+        error_message=error,
+        sent_at=datetime.datetime.utcnow() if success else None,
+    )
+    db.add(email_record)
+    db.commit()
+
+    return _to_response(meeting, invite_email_sent=invite_email_sent, invite_email_error=invite_email_error)
 
 
 @router.post("/{meeting_id}/reject", response_model=PendingMeetingResponse)
